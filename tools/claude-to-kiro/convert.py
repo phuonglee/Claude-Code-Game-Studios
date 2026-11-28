@@ -450,9 +450,67 @@ def convert_permissions(root, out):
   out[PERMISSIONS_FILE] = "\n".join(header + body) + "\n"
 
 
+# ----------------------------------------------------------------- hooks
+
+# Claude Code events and matchers -> Kiro triggers and matchers. A tool matcher
+# uses Kiro's category tags, which mean the same on every Kiro surface; the
+# adapter then picks the tools the Claude hook actually handled.
+EVENT_MAP = {"SessionStart": "SessionStart", "PreToolUse": "PreToolUse", "PostToolUse": "PostToolUse",
+             "PreCompact": "PreCompact", "Stop": "Stop"}
+MATCHER_MAP = {"Bash|PowerShell": "shell", "Write|Edit": "write", "Read": "read"}
+
+# Registered in Claude Code, left out here on purpose (see docs/KIRO.md):
+#   notify, log-agent, log-agent-stop   no Notification / SubagentStart events in Kiro, and the log is accepted as lost
+#   validate-agent-artifact             needs the subagent's transcript path; Kiro's SubagentStop does not send one
+SKIPPED_HOOKS = {"notify", "log-agent", "log-agent-stop", "validate-agent-artifact"}
+SKIPPED_EVENTS = {"Notification", "SubagentStart", "SubagentStop"}
+
+ADAPTER_DIR = Path(__file__).resolve().parent / "adapter"
+ADAPTER_FILES = ("kiro-adapter.sh", "kiro-adapter.py")
+
+
+def convert_hooks(root, out):
+  settings = root / ".claude" / "settings.json"
+  if not settings.is_file():
+    return
+  hooks = json.loads(settings.read_text()).get("hooks", {})
+  entries = []
+  for event, groups in hooks.items():
+    if event in SKIPPED_EVENTS:
+      continue
+    if event not in EVENT_MAP:
+      raise ValueError(f"hook event {event!r} has no Kiro mapping; add it to EVENT_MAP or SKIPPED_EVENTS")
+    for group in groups:
+      matcher = group.get("matcher", "")
+      for h in group.get("hooks", []):
+        m = re.search(r"\.claude/hooks/([\w.-]+)\.sh", h.get("command", ""))
+        if not m:
+          raise ValueError(f"cannot find the script in hook command {h.get('command')!r}")
+        script = m.group(1)
+        if script in SKIPPED_HOOKS:
+          continue
+        entry = {
+          "name": script,
+          "description": f"Claude Code {event} hook {script}.sh, run through the Kiro adapter",
+          "trigger": EVENT_MAP[event],
+        }
+        if matcher:
+          if matcher not in MATCHER_MAP:
+            raise ValueError(f"hook matcher {matcher!r} has no Kiro mapping")
+          entry["matcher"] = MATCHER_MAP[matcher]
+        entry["action"] = {"type": "command", "command": f"bash .kiro/hooks/kiro-adapter.sh .claude/hooks/{script}.sh"}
+        entry["timeout"] = int(h.get("timeout", 60))
+        entries.append(entry)
+  if not entries:
+    return
+  out[".kiro/hooks/ccgs-hooks.json"] = json.dumps({"version": "v1", "hooks": entries}, indent=2) + "\n"
+  for name in ADAPTER_FILES:
+    out[f".kiro/hooks/{name}"] = (ADAPTER_DIR / name).read_text()
+
+
 # ----------------------------------------------------------------- driver
 
-GENERATORS = [convert_all_steering, convert_all_skills, convert_all_agents, convert_permissions]
+GENERATORS = [convert_all_steering, convert_all_skills, convert_all_agents, convert_permissions, convert_hooks]
 
 
 def generate(root):

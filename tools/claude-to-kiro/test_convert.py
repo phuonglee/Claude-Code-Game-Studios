@@ -369,5 +369,49 @@ class Installer(unittest.TestCase):
     self.assertEqual(oct(self.dest.stat().st_mode & 0o777), "0o600")
 
 
+@unittest.skipUnless((REAL_ROOT / ".claude/settings.json").is_file(), "no real project")
+class RealHooks(unittest.TestCase):
+  @classmethod
+  def setUpClass(cls):
+    cls.out = convert.generate(REAL_ROOT)
+    cls.cfg = json.loads(cls.out[".kiro/hooks/ccgs-hooks.json"])
+
+  def test_expected_hooks(self):
+    names = [h["name"] for h in self.cfg["hooks"]]
+    self.assertEqual(len(names), 11)
+    for skipped in convert.SKIPPED_HOOKS:
+      self.assertNotIn(skipped, names)
+    self.assertEqual(self.cfg["version"], "v1")
+
+  def test_every_hook_script_exists_and_is_wired_once(self):
+    names = [h["name"] for h in self.cfg["hooks"]]
+    self.assertEqual(len(names), len(set(names)))
+    for h in self.cfg["hooks"]:
+      self.assertTrue((REAL_ROOT / ".claude/hooks" / (h["name"] + ".sh")).is_file(), h["name"])
+      self.assertEqual(h["action"]["command"], f"bash .kiro/hooks/kiro-adapter.sh .claude/hooks/{h['name']}.sh")
+      self.assertIn(h["trigger"], {"SessionStart", "PreToolUse", "PostToolUse", "PreCompact", "Stop"})
+      self.assertGreater(h["timeout"], 0)
+
+  def test_every_settings_hook_is_converted_or_listed_as_skipped(self):
+    settings = json.loads((REAL_ROOT / ".claude/settings.json").read_text())["hooks"]
+    wired = {h["name"] for h in self.cfg["hooks"]}
+    for event, groups in settings.items():
+      for g in groups:
+        for h in g["hooks"]:
+          script = h["command"].split(".claude/hooks/")[1].split(".sh")[0]
+          self.assertTrue(script in wired or script in convert.SKIPPED_HOOKS or event in convert.SKIPPED_EVENTS, (event, script))
+
+  def test_matchers_use_category_tags(self):
+    by = {h["name"]: h for h in self.cfg["hooks"]}
+    self.assertEqual(by["validate-commit"]["matcher"], "shell")
+    self.assertEqual(by["validate-write"]["matcher"], "write")
+    self.assertEqual(by["validate-read"]["matcher"], "read")
+    self.assertNotIn("matcher", by["session-start"])
+
+  def test_adapter_files_shipped(self):
+    self.assertIn(".kiro/hooks/kiro-adapter.sh", self.out)
+    self.assertIn(".kiro/hooks/kiro-adapter.py", self.out)
+
+
 if __name__ == "__main__":
   unittest.main()

@@ -1,0 +1,122 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "session-start",
+      "description": "Claude Code SessionStart hook session-start.sh, run through the Kiro adapter",
+      "trigger": "SessionStart",
+      "action": {
+        "type": "command",
+        "command": "bash .kiro/hooks/kiro-adapter.sh .claude/hooks/session-start.sh"
+      },
+      "timeout": 10
+    },
+    {
+      "name": "detect-gaps",
+      "description": "Claude Code SessionStart hook detect-gaps.sh, run through the Kiro adapter",
+      "trigger": "SessionStart",
+      "action": {
+        "type": "command",
+        "command": "bash .kiro/hooks/kiro-adapter.sh .claude/hooks/detect-gaps.sh"
+      },
+      "timeout": 10
+    },
+    {
+      "name": "validate-commit",
+      "description": "Claude Code PreToolUse hook validate-commit.sh, run through the Kiro adapter",
+      "trigger": "PreToolUse",
+      "matcher": "shell",
+      "action": {
+        "type": "command",
+        "command": "bash .kiro/hooks/kiro-adapter.sh .claude/hooks/validate-commit.sh"
+      },
+      "timeout": 15
+    },
+    {
+      "name": "validate-push",
+      "description": "Claude Code PreToolUse hook validate-push.sh, run through the Kiro adapter",
+      "trigger": "PreToolUse",
+      "matcher": "shell",
+      "action": {
+        "type": "command",
+        "command": "bash .kiro/hooks/kiro-adapter.sh .claude/hooks/validate-push.sh"
+      },
+      "timeout": 10
+    },
+    {
+      "name": "validate-registry",
+      "description": "Claude Code PreToolUse hook validate-registry.sh, run through the Kiro adapter",
+      "trigger": "PreToolUse",
+      "matcher": "write",
+      "action": {
+        "type": "command",
+        "command": "bash .kiro/hooks/kiro-adapter.sh .claude/hooks/validate-registry.sh"
+      },
+      "timeout": 15
+    },
+    {
+      "name": "validate-write",
+      "description": "Claude Code PreToolUse hook validate-write.sh, run through the Kiro adapter",
+      "trigger": "PreToolUse",
+      "matcher": "write",
+      "action": {
+        "type": "command",
+        "command": "bash .kiro/hooks/kiro-adapter.sh .claude/hooks/validate-write.sh"
+      },
+      "timeout": 15
+    },
+    {
+      "name": "validate-read",
+      "description": "Claude Code PreToolUse hook validate-read.sh, run through the Kiro adapter",
+      "trigger": "PreToolUse",
+      "matcher": "read",
+      "action": {
+        "type": "command",
+        "command": "bash .kiro/hooks/kiro-adapter.sh .claude/hooks/validate-read.sh"
+      },
+      "timeout": 10
+    },
+    {
+      "name": "validate-assets",
+      "description": "Claude Code PostToolUse hook validate-assets.sh, run through the Kiro adapter",
+      "trigger": "PostToolUse",
+      "matcher": "write",
+      "action": {
+        "type": "command",
+        "command": "bash .kiro/hooks/kiro-adapter.sh .claude/hooks/validate-assets.sh"
+      },
+      "timeout": 10
+    },
+    {
+      "name": "validate-skill-change",
+      "description": "Claude Code PostToolUse hook validate-skill-change.sh, run through the Kiro adapter",
+      "trigger": "PostToolUse",
+      "matcher": "write",
+      "action": {
+        "type": "command",
+        "command": "bash .kiro/hooks/kiro-adapter.sh .claude/hooks/validate-skill-change.sh"
+      },
+      "timeout": 5
+    },
+    {
+      "name": "pre-compact",
+      "description": "Claude Code PreCompact hook pre-compact.sh, run through the Kiro adapter",
+      "trigger": "PreCompact",
+      "action": {
+        "type": "command",
+        "command": "bash .kiro/hooks/kiro-adapter.sh .claude/hooks/pre-compact.sh"
+      },
+      "timeout": 10
+    },
+    {
+      "name": "session-stop",
+      "description": "Claude Code Stop hook session-stop.sh, run through the Kiro adapter",
+      "trigger": "Stop",
+      "action": {
+        "type": "command",
+        "command": "bash .kiro/hooks/kiro-adapter.sh .claude/hooks/session-stop.sh"
+      },
+      "timeout": 10
+    }
+  ]
+}
