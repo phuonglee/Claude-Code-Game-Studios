@@ -258,9 +258,86 @@ def convert_all_skills(root, out):
       convert_skill(d, out)
 
 
+# ----------------------------------------------------------------- agents
+
+TOOL_MAP = {
+  "Read": "read", "Glob": "read", "Grep": "read",
+  "Write": "write", "Edit": "write", "NotebookEdit": "write",
+  "Bash": "shell", "PowerShell": "shell",
+  "WebSearch": "web", "WebFetch": "web",
+  "Agent": "subagent", "Task": "subagent",
+}
+TOOL_ORDER = ["read", "write", "shell", "web", "subagent"]
+MAPPING_RESOURCE = "file://.kiro/steering/kiro-tool-mapping.md"
+
+MEMORY_SECTION = """
+
+## Project memory (Kiro)
+
+Your working notes live in `.claude/agent-memory/{name}/MEMORY.md`. Kiro loads
+the notes in that folder when they exist. Read them before you start. To
+remember something, create or update `MEMORY.md` there (a short index) and keep
+details in sibling files. Follow `.claude/rules/agent-memory.md`: record methods
+rather than states, and never record a temporary absence as a lasting fact.
+"""
+
+
+def map_tools(value):
+  names = [t.strip() for t in str(value).split(",") if t.strip()]
+  mapped = {TOOL_MAP[n] for n in names if n in TOOL_MAP}
+  unknown = [n for n in names if n not in TOOL_MAP]
+  if unknown:
+    raise ValueError(f"unmapped tool(s) {unknown}")
+  return [t for t in TOOL_ORDER if t in mapped]
+
+
+def convert_agent(path, out):
+  name = path.stem
+  src = f".claude/agents/{path.name}"
+  fm_text, body = split_frontmatter(path.read_text())
+  data, raw = parse_frontmatter(fm_text)
+  tools = map_tools(data.get("tools", ""))
+  disallowed = [t for t in map_tools(data.get("disallowedTools", "")) if t not in ("read",)]
+  resources = [MAPPING_RESOURCE]
+  if data.get("memory") == "project":
+    resources.append(f"file://.claude/agent-memory/{name}/*.md")
+    body = body.rstrip() + "\n" + MEMORY_SECTION.format(name=name)
+  skills = data.get("skills", [])
+  if isinstance(skills, str):
+    skills = [s.strip() for s in skills.strip("[]").split(",") if s.strip()]
+  for skill in skills:
+    resources.append(f"skill://.kiro/skills/{skill}/SKILL.md" if (path.parents[2] / ".claude/skills" / skill / "SKILL.md").is_file() else "")
+  resources = [r for r in resources if r]
+
+  lines = ["---", f"name: {data['name']}", f"description: {raw['description']}"]
+  lines.append("tools: " + json.dumps(tools))
+  if disallowed:
+    lines.append("excludedTools: " + json.dumps(disallowed))
+  lines.append("resources:")
+  lines += [f"  - {yaml_str(r)}" for r in resources]
+  lines.append("---")
+  out[f".kiro/agents/{name}.md"] = "\n".join(lines) + f"\n\n<!-- {GENERATED.format(src=src)} -->\n\n{body.strip()}\n"
+
+
+def convert_all_agents(root, out):
+  agents = root / ".claude" / "agents"
+  if not agents.is_dir():
+    return
+  for path in sorted(agents.glob("*.md")):
+    convert_agent(path, out)
+  # A skill an agent preloads may have become a manual steering file; point at that.
+  for key in list(out):
+    if key.startswith(".kiro/agents/"):
+      text = out[key]
+      for m in re.findall(r'skill://\.kiro/skills/([a-z0-9-]+)/SKILL\.md', text):
+        if f".kiro/skills/{m}/SKILL.md" not in out and f".kiro/steering/{m}.md" in out:
+          text = text.replace(f"skill://.kiro/skills/{m}/SKILL.md", f"file://.kiro/steering/{m}.md")
+      out[key] = text
+
+
 # ----------------------------------------------------------------- driver
 
-GENERATORS = [convert_all_steering, convert_all_skills]
+GENERATORS = [convert_all_steering, convert_all_skills, convert_all_agents]
 
 
 def generate(root):

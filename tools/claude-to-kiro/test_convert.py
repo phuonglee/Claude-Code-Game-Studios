@@ -221,5 +221,59 @@ class RealSkills(unittest.TestCase):
         self.assertNotRegex(text, r"(?m)^!`", key)
 
 
+class AgentMapping(unittest.TestCase):
+  def test_map_tools(self):
+    self.assertEqual(convert.map_tools("Read, Glob, Grep, Write, Edit, Bash"), ["read", "write", "shell"])
+    self.assertEqual(convert.map_tools("Read, WebSearch, Agent"), ["read", "web", "subagent"])
+    with self.assertRaises(ValueError):
+      convert.map_tools("Read, Telepathy")
+
+
+@unittest.skipUnless((REAL_ROOT / ".claude/agents").is_dir(), "no real project")
+class RealAgents(unittest.TestCase):
+  @classmethod
+  def setUpClass(cls):
+    cls.out = convert.generate(REAL_ROOT)
+    cls.sources = sorted((REAL_ROOT / ".claude/agents").glob("*.md"))
+
+  def test_all_present_and_named(self):
+    self.assertEqual(len(self.sources), 49)
+    for src in self.sources:
+      key = f".kiro/agents/{src.name}"
+      self.assertIn(key, self.out)
+      fm, body = convert.split_frontmatter(self.out[key])
+      data, _ = convert.parse_frontmatter(fm)
+      self.assertEqual(data["name"], src.stem)
+      self.assertTrue(data["description"])
+      self.assertGreater(len(body.strip()), 200, src.name)
+      for forbidden in ("maxTurns", "isolation", "memory:", "model:", "disallowedTools"):
+        self.assertNotIn(forbidden, fm, src.name)
+
+  def test_shell_follows_bash(self):
+    for src in self.sources:
+      sfm, _ = convert.split_frontmatter(src.read_text())
+      sdata, _ = convert.parse_frontmatter(sfm)
+      fm, _ = convert.split_frontmatter(self.out[f".kiro/agents/{src.name}"])
+      data, _ = convert.parse_frontmatter(fm)
+      has_bash = "Bash" in sdata["tools"]
+      self.assertEqual("shell" in json.loads(fm.split("tools: ")[1].split("\n")[0]), has_bash, src.name)
+      if "Bash" in sdata.get("disallowedTools", ""):
+        self.assertFalse(has_bash, src.name)
+        self.assertIn('excludedTools: ["shell"]', fm, src.name)
+
+  def test_memory_and_skills_resources(self):
+    for src in self.sources:
+      sfm, _ = convert.split_frontmatter(src.read_text())
+      sdata, _ = convert.parse_frontmatter(sfm)
+      text = self.out[f".kiro/agents/{src.name}"]
+      has_mem = f"file://.claude/agent-memory/{src.stem}/*.md" in text
+      self.assertEqual(has_mem, sdata.get("memory") == "project", src.name)
+      for skill in sdata.get("skills", []):
+        self.assertTrue(
+          f"skill://.kiro/skills/{skill}/SKILL.md" in text or f"file://.kiro/steering/{skill}.md" in text,
+          (src.name, skill),
+        )
+
+
 if __name__ == "__main__":
   unittest.main()
