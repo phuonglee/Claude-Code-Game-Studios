@@ -74,15 +74,21 @@ running anything.
 ## Acceptance results
 
 Checked on 2026-11-28 with Kiro CLI 3.7.0 (V3 engine) against a copy of the
-project, then in the Kiro IDE. The IDE runs shell commands with a tool called
-`run_command` (the CLI calls it `execute_bash`). The first adapter did not know
-that name and let a commit with a corrupt JSON file through in the IDE. The
-adapter now knows the IDE's tool names (`run_command`, `create`, `edit_code`,
-`fsWrite`, `strReplace`, `readFile`), and also recognizes a tool by its input
-(a `command` field is a shell command; a path with text is a write; a path
-with an old string is an edit). A tool call it still does not recognize is
+project, then in the Kiro IDE. In the IDE session the shell tool reached the
+hooks as `execute_bash`, the same name as in the CLI. Kiro's code also has the
+names `run_command`, `create`, `edit_code`, `fsWrite`, `strReplace` and
+`readFile`; the adapter accepts them too, and recognizes an unknown tool by its
+input (a `command` field is a shell command; a path with text is a write; a
+path with an old string is an edit). A tool call it does not recognize is
 recorded, by name and field names only, in
 `production/session-logs/kiro-adapter.log`.
+
+**A limit shared with Claude Code.** `validate-commit` runs before the shell
+command, and checks what is staged at that moment. One command that both stages
+a corrupt JSON file and commits it (`git add bad.json && git commit ...`) passes,
+because nothing bad is staged yet when the hook looks. The original hook in
+Claude Code behaves the same (checked with the same command). A git
+`pre-commit` hook would close the gap, but upstream does not ship one.
 
 | Check | Result |
 |---|---|
@@ -91,7 +97,8 @@ recorded, by name and field names only, in
 | Skills in Kiro | `/start` loaded and asked the onboarding question as a numbered list. `/brainstorm` ran its step 0, produced a brief and asked before writing. `/hotfix` (manual steering) ran as a slash command. `/skill-test static start` and `/skill-test spec start` passed |
 | Agents in Kiro | `game-designer` started as a sub-agent by name, with no shell tool, as its source file says |
 | Steering in Kiro | The model saw the session-start block, the skill list and the tool-mapping steering |
-| Not checked | The Kiro IDE itself, `/setup-engine` through to a built game, the other 72 skills' specs, and a permission prompt count compared with Claude Code |
+| Permissions | With the installed rules, Kiro CLI refused all of: `git push --force`, `git push -f`, `git push <remote> +HEAD`, `git reset --hard`, `git clean -n -f`, `git clean -n -fdx`, `rm -rf`, a force push after `&&`, and reading and writing `.env.ccgs-test`; `git status` still ran. In the IDE, `rm -rf` was refused. Kiro's code maps `execute_bash` and `run_command` to the same `shell` capability, so shell rules apply to both names |
+| Not checked | The other deny patterns in the IDE itself (the CLI and the IDE share the permission file), `/setup-engine` through to a built game, the other 72 skills' specs, and a permission prompt count compared with Claude Code |
 
 An overall percentage cannot be measured from these checks. They show that the
 workflow, the guards and the protocol work in Kiro. The known losses are the
