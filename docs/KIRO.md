@@ -74,9 +74,15 @@ running anything.
 ## Acceptance results
 
 Checked on 2026-11-28 with Kiro CLI 3.7.0 (V3 engine) against a copy of the
-project. The IDE was not run; it uses the same files, but its hook payload could
-differ from the CLI's in field names. The adapter accepts the IDE's documented
-aliases (`fsWrite`, `strReplace`, `executeBash`).
+project, then in the Kiro IDE. The IDE runs shell commands with a tool called
+`run_command` (the CLI calls it `execute_bash`). The first adapter did not know
+that name and let a commit with a corrupt JSON file through in the IDE. The
+adapter now knows the IDE's tool names (`run_command`, `create`, `edit_code`,
+`fsWrite`, `strReplace`, `readFile`), and also recognizes a tool by its input
+(a `command` field is a shell command; a path with text is a write; a path
+with an old string is an edit). A tool call it still does not recognize is
+recorded, by name and field names only, in
+`production/session-logs/kiro-adapter.log`.
 
 | Check | Result |
 |---|---|

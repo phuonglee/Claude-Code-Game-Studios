@@ -66,6 +66,34 @@ class Translate(unittest.TestCase):
     self.assertEqual(adapter.translate({"hook_event_name": "SessionStart", "cwd": "/p"})["source"], "startup")
     self.assertEqual(adapter.translate({"hook_event_name": "Stop", "cwd": "/p"})["hook_event_name"], "Stop")
 
+  def test_ide_tool_names(self):
+    for name in ("run_command", "runCommand"):
+      out = adapter.translate(self.pre(name, command="git commit -m x", description="d"))
+      self.assertEqual((out["tool_name"], out["tool_input"]), ("Bash", {"command": "git commit -m x"}), name)
+    out = adapter.translate(self.pre("create", path="/p/a.json", content="{}"))
+    self.assertEqual((out["tool_name"], out["tool_input"]), ("Write", {"file_path": "/p/a.json", "content": "{}"}))
+    out = adapter.translate(self.pre("edit_code", targetFile="/p/a", oldStr="x", newStr="y"))
+    self.assertEqual(out["tool_name"], "Edit")
+    self.assertEqual(out["tool_input"]["file_path"], "/p/a")
+    out = adapter.translate(self.pre("fsWrite", path="/p/a", text="t"))
+    self.assertEqual(out["tool_name"], "Write")
+    out = adapter.translate(self.pre("strReplace", path="/p/a", oldStr="x", newStr="y"))
+    self.assertEqual(out["tool_name"], "Edit")
+    out = adapter.translate(self.pre("readFile", path="/p/a"))
+    self.assertEqual(out["tool_name"], "Read")
+
+  def test_unknown_names_recognized_by_input_shape(self):
+    out = adapter.translate(self.pre("some_future_shell", command="git push -f"))
+    self.assertEqual((out["tool_name"], out["tool_input"]), ("Bash", {"command": "git push -f"}))
+    out = adapter.translate(self.pre("future_write", path="/p/a", content="c"))
+    self.assertEqual(out["tool_name"], "Write")
+    out = adapter.translate(self.pre("future_edit", path="/p/a", old_str="x", new_str="y"))
+    self.assertEqual(out["tool_name"], "Edit")
+
+  def test_process_and_mcp_tools_are_not_shell(self):
+    for name in ("control_process", "get_process_output", "list_processes", "mcp_srv_run"):
+      self.assertIsNone(adapter.translate(self.pre(name, command="stop")), name)
+
   def test_subagent_name_becomes_agent_type(self):
     p = dict(self.pre("fs_write", path="/p/a", text="x"), agent_name="qa-tester")
     self.assertEqual(adapter.translate(p)["agent_type"], "qa-tester")
@@ -149,6 +177,37 @@ class AgainstRealHooks(unittest.TestCase):
     finally:
       subprocess.run(["git", "reset", "-q", "assets/data/bad.json"], cwd=self.proj)
       (data / "bad.json").unlink()
+
+  def test_ide_run_command_blocks_corrupt_data_file(self):
+    data = self.proj / "assets" / "data"
+    data.mkdir(parents=True, exist_ok=True)
+    (data / "bad.json").write_text("{ not json")
+    subprocess.run(["git", "add", "assets/data/bad.json"], cwd=self.proj, check=True)
+    try:
+      for name in ("run_command", "runCommand"):
+        kiro = self.kiro("validate-commit", {
+          "hook_event_name": "PreToolUse", "cwd": str(self.proj), "session_id": "s",
+          "tool_name": name, "tool_input": {"command": 'git commit -m "x"', "description": "Commit"},
+        })
+        self.assertEqual(kiro[0], 2, (name, kiro))
+        self.assertIn("bad.json", kiro[2])
+    finally:
+      subprocess.run(["git", "reset", "-q", "assets/data/bad.json"], cwd=self.proj)
+      (data / "bad.json").unlink()
+
+  def test_skipped_tool_is_logged_without_values(self):
+    log = self.proj / "production" / "session-logs" / "kiro-adapter.log"
+    if log.exists():
+      log.unlink()
+    kiro = self.kiro("validate-commit", {
+      "hook_event_name": "PreToolUse", "cwd": str(self.proj), "tool_name": "grep_search",
+      "tool_input": {"query": "SECRET-VALUE"},
+    })
+    self.assertEqual(kiro, (0, "", ""))
+    text = log.read_text()
+    self.assertIn('"tool_name": "grep_search"', text)
+    self.assertIn('"input_keys": ["query"]', text)
+    self.assertNotIn("SECRET-VALUE", text)
 
   def test_commit_hook_allows_non_commit_command(self):
     kiro = self.kiro("validate-commit", {

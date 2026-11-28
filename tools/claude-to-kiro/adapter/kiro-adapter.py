@@ -31,11 +31,20 @@ def norm(name):
   return re.sub(r"[^a-z0-9]", "", str(name or "").lower())
 
 
-WRITE = {"fswrite", "write", "createfile", "writefile"}
+# Tool IDs seen in Kiro CLI and Kiro IDE (the IDE runs shell commands as
+# run_command, and has its own names for file tools), normalized by norm().
+WRITE = {"fswrite", "write", "createfile", "writefile", "create"}
 APPEND = {"fsappend", "append"}
-REPLACE = {"strreplace", "replace", "edit"}
-SHELL = {"executebash", "executecmd", "executepwsh", "shell", "bash"}
-READ = {"readfile", "fsread", "read", "readcode"}
+REPLACE = {"strreplace", "replace", "edit", "editcode"}
+SHELL = {"executebash", "executecmd", "executepwsh", "shell", "bash", "runcommand"}
+READ = {"readfile", "fsread", "read", "readcode", "readfiles"}
+# Never shell or file writes, whatever fields they carry.
+NOT_SHELL = {"controlprocess", "getprocessoutput", "listprocesses"}
+
+PATH_KEYS = ("path", "file_path", "filePath", "targetFile", "target_file")
+TEXT_KEYS = ("text", "content", "fileText", "file_text", "contents")
+OLD_KEYS = ("oldStr", "old_str", "old_string", "oldString")
+NEW_KEYS = ("newStr", "new_str", "new_string", "newString")
 
 
 def pick(d, *names):
@@ -52,19 +61,39 @@ def read_text(path):
     return None
 
 
+def kind_of(name, ti, path):
+  """The tool's kind by name, else by the shape of its input, so a renamed
+  tool is still checked. Returns one of the normalized names above, or ''."""
+  for group, label in ((SHELL, "bash"), (WRITE, "write"), (APPEND, "append"), (REPLACE, "edit"), (READ, "read")):
+    if name in group:
+      return label
+  if name in NOT_SHELL or name.startswith("mcp"):
+    return ""
+  if isinstance(ti.get("command"), str):
+    return "bash"
+  if path is not None and pick(ti, *OLD_KEYS) is not None:
+    return "edit"
+  if path is not None and pick(ti, *TEXT_KEYS) is not None:
+    return "write"
+  return ""
+
+
 def tool_payload(payload, event):
   """The Claude `tool_name`/`tool_input` for a Kiro tool call, or None when
   this is a tool the Claude hook never saw (glob, grep, delete, MCP...)."""
   name = norm(payload.get("tool_name"))
   ti = payload.get("tool_input") or {}
-  path = pick(ti, "path", "file_path", "filePath")
+  if not isinstance(ti, dict):
+    ti = {}
+  path = pick(ti, *PATH_KEYS)
+  name = kind_of(name, ti, path)
 
-  if name in WRITE:
-    content = pick(ti, "text", "content", "fileText", "file_text")
+  if name == "write":
+    content = pick(ti, *TEXT_KEYS)
     return "Write", {"file_path": path, "content": content if content is not None else ""}
 
-  if name in APPEND:
-    text = pick(ti, "text", "content") or ""
+  if name == "append":
+    text = pick(ti, *TEXT_KEYS) or ""
     current = read_text(path) if path else None
     if event == "PostToolUse":
       return "Write", {"file_path": path, "content": current if current is not None else text}
@@ -74,18 +103,18 @@ def tool_payload(payload, event):
     # content into itself plus the new text.
     return "Edit", {"file_path": path, "old_string": current, "new_string": current + text, "replace_all": False}
 
-  if name in REPLACE:
+  if name == "edit":
     return "Edit", {
       "file_path": path,
-      "old_string": pick(ti, "oldStr", "old_str", "old_string", "oldString") or "",
-      "new_string": pick(ti, "newStr", "new_str", "new_string", "newString") or "",
+      "old_string": pick(ti, *OLD_KEYS) or "",
+      "new_string": pick(ti, *NEW_KEYS) or "",
       "replace_all": bool(pick(ti, "replace_all", "replaceAll")),
     }
 
-  if name in SHELL:
+  if name == "bash":
     return "Bash", {"command": pick(ti, "command", "cmd") or ""}
 
-  if name in READ:
+  if name == "read":
     out = {"file_path": path}
     for k in DROP_FIELDS_WHEN_NULL:
       v = pick(ti, k)
@@ -122,6 +151,22 @@ def translate(payload):
   elif event == "Stop":
     out["stop_hook_active"] = False
   return out
+
+
+def note_skipped(root, payload, script):
+  """Record a tool call the adapter did not recognize: the tool's name and
+  its input field names only, never their values. The folder is gitignored."""
+  try:
+    ti = payload.get("tool_input") or {}
+    keys = sorted(ti) if isinstance(ti, dict) else []
+    log = Path(root) / "production" / "session-logs" / "kiro-adapter.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps({"event": payload.get("hook_event_name"), "tool_name": payload.get("tool_name"),
+                       "input_keys": keys, "hook": script})
+    with open(log, "a") as f:
+      f.write(line + "\n")
+  except Exception:
+    pass
 
 
 def project_root(payload):
@@ -173,9 +218,11 @@ def main(argv):
     return 0
   event = payload.get("hook_event_name") or ""
   claude = translate(payload)
-  if claude is None:
-    return 0
   root = project_root(payload)
+  if claude is None:
+    if event in ("PreToolUse", "PostToolUse"):
+      note_skipped(root, payload, script)
+    return 0
   if not Path(root, script).is_file():
     print(f"kiro-adapter: {script} not found under {root}; hook skipped", file=sys.stderr)
     return 0
