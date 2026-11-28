@@ -275,5 +275,99 @@ class RealAgents(unittest.TestCase):
         )
 
 
+import importlib.util
+
+
+def load_installer():
+  spec = importlib.util.spec_from_file_location("install_permissions", Path(__file__).parent / "install-permissions.py")
+  mod = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(mod)
+  return mod
+
+
+@unittest.skipUnless((REAL_ROOT / ".claude/settings.json").is_file(), "no real project")
+class RealPermissions(unittest.TestCase):
+  @classmethod
+  def setUpClass(cls):
+    cls.out = convert.generate(REAL_ROOT)
+    cls.text = cls.out[convert.PERMISSIONS_FILE]
+    cls.settings = json.loads((REAL_ROOT / ".claude/settings.json").read_text())["permissions"]
+
+  def test_every_deny_pattern_has_a_rule(self):
+    for entry in self.settings["deny"]:
+      tool, pattern = entry.split("(", 1)
+      pattern = pattern[:-1]
+      self.assertIn(json.dumps(pattern, ensure_ascii=False), self.text, entry)
+
+  def test_deny_comes_first_and_capabilities_map(self):
+    self.assertLess(self.text.index("effect: deny"), self.text.index("effect: allow"))
+    self.assertIn("capability: fs_read\n    effect: deny", self.text)
+    self.assertIn('"**/.env*"', self.text)
+    self.assertIn("capability: fs_write\n    effect: deny", self.text)
+    self.assertIn('"git push --force*"', self.text)
+    self.assertIn('"rm -rf *"', self.text)
+
+  def test_broad_godot_allow_not_granted(self):
+    allow = self.text.split("effect: allow", 1)[1]
+    self.assertNotIn('"godot *"', allow)
+    self.assertIn('"godot --version"', allow)
+
+  def test_counts_match(self):
+    deny_unique = len(set(self.settings["deny"]) - {e for e in self.settings["deny"] if e.startswith("PowerShell(") and e.replace("PowerShell(", "Bash(", 1) in self.settings["deny"]})
+    n_rules = sum(1 for l in self.text.split("\n") if l.startswith("      - "))
+    self.assertGreaterEqual(n_rules, deny_unique)
+
+
+class Installer(unittest.TestCase):
+  def setUp(self):
+    self.mod = load_installer()
+    self.tmp = tempfile.TemporaryDirectory()
+    self.home = Path(self.tmp.name) / "home"
+    self.root = Path(self.tmp.name) / "proj"
+    (self.root / ".kiro").mkdir(parents=True)
+    (self.root / convert.PERMISSIONS_FILE).write_text(
+      "# header\nrules:\n  - capability: shell\n    effect: deny\n    match:\n      - \"rm -rf *\"\n"
+    )
+    self.dest = self.home / ".kiro/workspace-roots" / self.mod.workspace_hash(self.root) / "permissions.yaml"
+
+  def tearDown(self):
+    self.tmp.cleanup()
+
+  def run_inst(self, *extra):
+    return self.mod.main(["--root", str(self.root), "--home", str(self.home), *extra])
+
+  def test_hash_is_sha256_prefix_of_path(self):
+    self.assertEqual(self.mod.workspace_hash(Path("/home/fuonglee/Work")), "db6a45dcc50188f5")
+
+  def test_dry_run_writes_nothing(self):
+    with contextlib.redirect_stdout(io.StringIO()):
+      self.assertEqual(self.run_inst(), 0)
+    self.assertFalse(self.dest.exists())
+
+  def test_apply_keeps_trust_and_user_rules_and_is_idempotent(self):
+    self.dest.parent.mkdir(parents=True)
+    self.dest.write_text("rules:\n  - capability: shell\n    effect: allow\n    match:\n      - \"make *\"\nworkspaceTrusted: true\n")
+    with contextlib.redirect_stdout(io.StringIO()):
+      self.assertEqual(self.run_inst("--apply"), 0)
+      first = self.dest.read_text()
+      self.assertEqual(self.run_inst("--apply"), 0)
+    self.assertEqual(first, self.dest.read_text())
+    self.assertIn("workspaceTrusted: true", first)
+    self.assertIn('"make *"', first)
+    self.assertIn('"rm -rf *"', first)
+    self.assertEqual(first.count(self.mod.MARK_BEGIN), 1)
+    self.assertEqual(first.count("rules:"), 1)
+
+  def test_empty_rules_file(self):
+    self.dest.parent.mkdir(parents=True)
+    self.dest.write_text("rules: []\nworkspaceTrusted: true\n")
+    with contextlib.redirect_stdout(io.StringIO()):
+      self.assertEqual(self.run_inst("--apply"), 0)
+    text = self.dest.read_text()
+    self.assertNotIn("[]", text)
+    self.assertIn("workspaceTrusted: true", text)
+    self.assertEqual(oct(self.dest.stat().st_mode & 0o777), "0o600")
+
+
 if __name__ == "__main__":
   unittest.main()

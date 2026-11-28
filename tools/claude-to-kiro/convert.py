@@ -335,9 +335,124 @@ def convert_all_agents(root, out):
       out[key] = text
 
 
+# ----------------------------------------------------------------- permissions
+
+# Kiro reads workspace permissions from ~/.kiro/workspace-roots/<hash>/permissions.yaml,
+# outside the repository, and refuses agent writes under .kiro/settings/. So the
+# rules are generated into a file the repo can carry, and install-permissions.py
+# copies them to where Kiro looks.
+PERMISSIONS_FILE = ".kiro/permissions.workspace.yaml"
+MARK_BEGIN = "# BEGIN claude-to-kiro (managed block, do not edit)"
+MARK_END = "# END claude-to-kiro"
+
+# Allowed by a skill's allowed-tools in Claude Code, but broad enough to run
+# arbitrary project code. Kiro keeps asking for these.
+NOT_ALLOWED = {"godot *", "timeout 1800 godot --headless *", "timeout 900 godot --headless *"}
+
+FS_TOOLS = {"Read": "fs_read", "Edit": "fs_write", "Write": "fs_write"}
+
+
+def split_tools(text):
+  """Split an allowed-tools value on top-level commas (not those inside parentheses)."""
+  out, depth, cur = [], 0, ""
+  for ch in text:
+    if ch == "(":
+      depth += 1
+    elif ch == ")":
+      depth -= 1
+    if ch == "," and depth == 0:
+      out.append(cur.strip())
+      cur = ""
+    else:
+      cur += ch
+  if cur.strip():
+    out.append(cur.strip())
+  return out
+
+
+def rules_from_claude(root):
+  """Return ([(capability, effect, pattern)], [skipped pattern]) in a stable order."""
+  rules, skipped = [], []
+
+  def add(capability, effect, pattern):
+    item = (capability, effect, pattern)
+    if item not in rules:
+      rules.append(item)
+
+  settings = root / ".claude" / "settings.json"
+  perms = json.loads(settings.read_text()).get("permissions", {}) if settings.is_file() else {}
+  for effect in ("deny", "allow"):
+    for entry in perms.get(effect, []):
+      m = re.fullmatch(r"(\w+)\((.*)\)", entry, re.S)
+      if not m:
+        raise ValueError(f"unreadable permission entry {entry!r}")
+      tool, pattern = m.groups()
+      if tool in ("Bash", "PowerShell"):
+        add("shell", effect, pattern)
+      elif tool in FS_TOOLS:
+        add(FS_TOOLS[tool], effect, pattern)
+      else:
+        raise ValueError(f"unmapped permission tool in {entry!r}")
+
+  skills = root / ".claude" / "skills"
+  if skills.is_dir():
+    for d in sorted(skills.iterdir()):
+      f = d / "SKILL.md"
+      if not f.is_file():
+        continue
+      fm_text, _ = split_frontmatter(f.read_text())
+      _, raw = parse_frontmatter(fm_text)
+      for tool in split_tools(raw.get("allowed-tools", "")):
+        m = re.fullmatch(r"Bash\((.*)\)", tool, re.S)
+        if not m:
+          continue
+        pattern = m.group(1).replace(f"*/.claude/skills/{d.name}/../../", ".claude/")
+        if pattern in NOT_ALLOWED:
+          if pattern not in skipped:
+            skipped.append(pattern)
+          continue
+        add("shell", "allow", pattern)
+
+  # The two writes the project's protocol exempts from "May I write?".
+  add("fs_write", "allow", ".claude/agent-memory/**")
+  add("fs_write", "allow", "production/session-state/**")
+  return rules, skipped
+
+
+def render_rules(rules, skipped):
+  groups = {}
+  for capability, effect, pattern in rules:
+    groups.setdefault((effect, capability), []).append(pattern)
+  lines = []
+  for effect in ("deny", "allow"):
+    for (eff, capability), patterns in groups.items():
+      if eff != effect:
+        continue
+      lines.append(f"  - capability: {capability}")
+      lines.append(f"    effect: {effect}")
+      lines.append("    match:")
+      lines += [f"      - {yaml_str(p)}" for p in patterns]
+  return lines
+
+
+def convert_permissions(root, out):
+  if not (root / ".claude" / "settings.json").is_file():
+    return
+  rules, skipped = rules_from_claude(root)
+  header = [
+    f"# {GENERATED.format(src='.claude/settings.json and the allowed-tools of .claude/skills/*/SKILL.md')}",
+    "# Kiro does not read this file. It reads ~/.kiro/workspace-roots/<hash>/permissions.yaml.",
+    "# Install it with: python3 tools/claude-to-kiro/install-permissions.py --apply",
+  ]
+  if skipped:
+    header.append("# Left out on purpose (Claude Code allowed them, Kiro keeps asking): " + "; ".join(skipped))
+  body = ["rules:"] + render_rules(rules, skipped)
+  out[PERMISSIONS_FILE] = "\n".join(header + body) + "\n"
+
+
 # ----------------------------------------------------------------- driver
 
-GENERATORS = [convert_all_steering, convert_all_skills, convert_all_agents]
+GENERATORS = [convert_all_steering, convert_all_skills, convert_all_agents, convert_permissions]
 
 
 def generate(root):
