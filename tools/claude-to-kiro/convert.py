@@ -503,6 +503,16 @@ def convert_hooks(root, out):
         entries.append(entry)
   if not entries:
     return
+  # Kiro drops PostToolUse output and PreToolUse warnings; the adapter queues
+  # them and this hands them to the agent when it stops (exit 1 = keep working).
+  for trigger in ("Stop", "SubagentStop"):
+    entries.append({
+      "name": f"deliver-hook-messages-{trigger.lower()}",
+      "description": "Deliver the hook messages Kiro could not show when they ran (queued by the adapter)",
+      "trigger": trigger,
+      "action": {"type": "command", "command": "bash .kiro/hooks/kiro-adapter.sh --flush"},
+      "timeout": 10,
+    })
   out[".kiro/hooks/ccgs-hooks.json"] = json.dumps({"version": "v1", "hooks": entries}, indent=2) + "\n"
   for name in ADAPTER_FILES:
     out[f".kiro/hooks/{name}"] = (ADAPTER_DIR / name).read_text()

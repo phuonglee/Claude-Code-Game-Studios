@@ -100,22 +100,63 @@ class Translate(unittest.TestCase):
 
 
 class Output(unittest.TestCase):
-  def test_block_passes_stderr_and_code(self):
-    self.assertEqual(adapter.translate_output("", "no\n", 2, "PreToolUse"), ("", "no\n", 2))
+  def test_pre_tool_block_passes_stderr_and_code(self):
+    self.assertEqual(adapter.translate_output("", "no\n", 2, "PreToolUse"), ("", "no\n", 2, ""))
 
-  def test_json_additional_context_becomes_stdout(self):
-    j = json.dumps({"systemMessage": "m", "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "m"}})
-    self.assertEqual(adapter.translate_output(j + "\n", "", 0, "PostToolUse"), ("m\n", "", 0))
+  def test_pre_tool_warning_is_queued_not_printed(self):
+    j = json.dumps({"systemMessage": "m", "hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": "m"}})
+    self.assertEqual(adapter.translate_output(j + "\n", "", 0, "PreToolUse"), ("", "", 0, "m"))
 
-  def test_system_message_only_goes_to_stderr(self):
-    out = adapter.translate_output('{"systemMessage":"user only"}\n', "", 0, "SubagentStop")
-    self.assertEqual(out, ("", "user only\n", 0))
+  def test_post_tool_output_is_queued_whatever_the_code(self):
+    self.assertEqual(adapter.translate_output("", "broken\n", 2, "PostToolUse"), ("", "", 0, "broken"))
+    j = json.dumps({"hookSpecificOutput": {"additionalContext": "advice"}})
+    self.assertEqual(adapter.translate_output(j, "", 0, "PostToolUse"), ("", "", 0, "advice"))
+    self.assertEqual(adapter.translate_output("", "", 0, "PostToolUse"), ("", "", 0, ""))
 
-  def test_plain_stdout_passes_through(self):
-    self.assertEqual(adapter.translate_output("context\nlines\n", "", 0, "SessionStart"), ("context\nlines\n", "", 0))
+  def test_session_start_stdout_passes_through(self):
+    self.assertEqual(adapter.translate_output("context\nlines\n", "", 0, "SessionStart"), ("context\nlines\n", "", 0, ""))
 
   def test_stop_output_discarded(self):
-    self.assertEqual(adapter.translate_output("x", "y", 3, "Stop"), ("", "", 0))
+    self.assertEqual(adapter.translate_output("x", "y", 3, "Stop"), ("", "", 0, ""))
+
+
+class Queue(unittest.TestCase):
+  def setUp(self):
+    self.tmp = tempfile.TemporaryDirectory()
+    self.root = self.tmp.name
+
+  def tearDown(self):
+    self.tmp.cleanup()
+
+  def flush(self):
+    import io, contextlib
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+      code = adapter.flush(self.root)
+    return code, err.getvalue()
+
+  def test_empty_queue_lets_the_agent_stop(self):
+    self.assertEqual(self.flush(), (0, ""))
+
+  def test_flush_delivers_once_deduplicated_then_clears(self):
+    c = {"hook_event_name": "PostToolUse", "tool_name": "Write", "tool_input": {"file_path": "assets/data/a.json"}}
+    adapter.enqueue(self.root, ".claude/hooks/validate-assets.sh", c, "a.json is not valid JSON")
+    adapter.enqueue(self.root, ".claude/hooks/validate-assets.sh", c, "a.json is not valid JSON")
+    code, err = self.flush()
+    self.assertEqual(code, 1)
+    self.assertEqual(err.count("a.json is not valid JSON"), 1)
+    self.assertIn("[validate-assets after Write on assets/data/a.json]", err)
+    self.assertFalse(adapter.queue_path(self.root).exists())
+    self.assertEqual(self.flush(), (0, ""))
+
+  def test_long_queue_is_cut(self):
+    c = {"tool_name": "Write", "tool_input": {"file_path": "x"}}
+    for i in range(50):
+      adapter.enqueue(self.root, "h.sh", c, f"message {i} " + "x" * 300)
+    code, err = self.flush()
+    self.assertEqual(code, 1)
+    self.assertLess(len(err), adapter.FLUSH_LIMIT + 200)
+    self.assertIn("(cut;", err)
 
 
 def make_project(tmp):
@@ -154,6 +195,15 @@ class AgainstRealHooks(unittest.TestCase):
 
   def kiro(self, hook, payload):
     return run(["bash", ".kiro/hooks/kiro-adapter.sh", f".claude/hooks/{hook}.sh"], payload, self.proj)
+
+  def stop(self):
+    return run(["bash", ".kiro/hooks/kiro-adapter.sh", "--flush"],
+               {"hook_event_name": "Stop", "cwd": str(self.proj), "session_id": "s"}, self.proj)
+
+  def setUp(self):
+    q = self.proj / "production" / "session-logs" / "kiro-hook-queue.jsonl"
+    if q.exists():
+      q.unlink()
 
   def claude(self, hook, payload):
     return run(["bash", f".claude/hooks/{hook}.sh"], payload, self.proj, {"CLAUDE_PROJECT_DIR": str(self.proj)})
@@ -216,18 +266,19 @@ class AgainstRealHooks(unittest.TestCase):
     })
     self.assertEqual(kiro[0], 0, kiro)
 
-  def test_write_hook_warning_reaches_agent_context(self):
+  def test_write_hook_warning_reaches_agent_at_stop(self):
     content = "modes:\n  rigor: bogus\n"
     claude = self.claude("validate-write", {"tool_name": "Write", "tool_input": {"file_path": "project.yaml", "content": content}})
     kiro = self.kiro("validate-write", {
       "hook_event_name": "PreToolUse", "cwd": str(self.proj), "tool_name": "fs_write",
       "tool_input": {"path": str(self.proj / "project.yaml"), "text": content},
     })
-    self.assertEqual(claude[0], 0)
-    self.assertEqual(kiro[0], 0, kiro)
     expected = json.loads(claude[1])["hookSpecificOutput"]["additionalContext"]
     self.assertTrue(expected, "the fixture must produce a warning")
-    self.assertEqual(kiro[1].strip(), expected.strip())
+    self.assertEqual(kiro, (0, "", ""))  # Kiro would drop it, so nothing is printed
+    code, out, err = self.stop()
+    self.assertEqual(code, 1)
+    self.assertIn(expected.strip(), err)
 
   def test_edit_translation_matches_claude(self):
     old = (self.proj / "project.yaml").read_text()
@@ -240,7 +291,33 @@ class AgainstRealHooks(unittest.TestCase):
     })
     self.assertEqual(claude[0], kiro[0])
     expected = json.loads(claude[1])["hookSpecificOutput"]["additionalContext"].strip() if claude[1].strip() else ""
-    self.assertEqual(kiro[1].strip(), expected)
+    code, out, err = self.stop()
+    if expected:
+      self.assertEqual(code, 1)
+      self.assertIn(expected, err)
+    else:
+      self.assertEqual((code, err), (0, ""))
+
+  def test_broken_json_write_reaches_agent_at_stop(self):
+    data = self.proj / "assets" / "data"
+    data.mkdir(parents=True, exist_ok=True)
+    f = data / "ccgs_hooktest.json"
+    f.write_text("{ not json")
+    try:
+      claude = self.claude("validate-assets", {"tool_name": "Write", "tool_input": {"file_path": str(f), "content": "{ not json"}})
+      self.assertEqual(claude[0], 2)
+      kiro = self.kiro("validate-assets", {
+        "hook_event_name": "PostToolUse", "cwd": str(self.proj), "tool_name": "fs_write",
+        "tool_input": {"path": str(f), "text": "{ not json"}, "tool_response": "Created",
+      })
+      self.assertEqual(kiro, (0, "", ""))
+      code, out, err = self.stop()
+      self.assertEqual(code, 1)
+      self.assertIn("is not valid JSON", err)
+      self.assertIn(claude[2].strip().split("\n")[1].strip(), err)
+      self.assertEqual(self.stop(), (0, "", ""))
+    finally:
+      f.unlink()
 
   def test_read_hook_refuses_big_design_doc_unless_bounded(self):
     d = self.proj / "design"

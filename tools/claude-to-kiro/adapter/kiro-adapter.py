@@ -9,10 +9,12 @@ Kiro sends a payload on stdin that differs from Claude Code's:
   fields       path, text, oldStr, newStr  (Claude: file_path, content, old_string, new_string)
 This script rewrites the payload into Claude's shape, runs the original hook
 unchanged, and rewrites its answer back:
-  exit 2            blocks the tool in both; stderr goes back to the agent
-  exit 0, JSON out  Claude's hookSpecificOutput.additionalContext is printed as
-                    plain text, which Kiro adds to the agent's context
-  Stop event        output is discarded (the Claude hook is registered async)
+  PreToolUse exit 2  blocks the tool in both; stderr goes back to the agent
+  SessionStart       stdout goes to the agent, as in Claude Code
+  anything else      Kiro would drop it (PostToolUse output, PreToolUse warnings),
+                     so it is queued and `--flush`, run as a Stop hook, hands it
+                     to the agent at the end of the turn
+  Stop event         the Claude hook's output is discarded (it is registered async)
 
 Standard library only. Generated copy: edit tools/claude-to-kiro/adapter/.
 """
@@ -178,14 +180,10 @@ def project_root(payload):
   return cwd
 
 
-def translate_output(stdout, stderr, code, event):
-  """Return (stdout_text, stderr_text, exit_code) for Kiro."""
-  if event == "Stop":
-    return "", "", 0
-  if code != 0:
-    msg = stderr.strip() or stdout.strip()
-    return "", msg + ("\n" if msg else ""), code
-  text, notes = "", []
+def hook_message(stdout, stderr):
+  """What the Claude hook meant the model to read: additionalContext, else
+  systemMessage, else plain stdout; plus stderr."""
+  parts = []
   body = stdout.strip()
   if body:
     try:
@@ -194,20 +192,110 @@ def translate_output(stdout, stderr, code, event):
       data = None
     if isinstance(data, dict):
       hso = data.get("hookSpecificOutput") or {}
-      if hso.get("additionalContext"):
-        text = str(hso["additionalContext"])
-      elif data.get("systemMessage"):
-        notes.append(str(data["systemMessage"]))
+      text = hso.get("additionalContext") or data.get("systemMessage")
+      if text:
+        parts.append(str(text).strip())
     else:
-      text = body
-  if stderr.strip():
-    notes.append(stderr.strip())
-  return (text + "\n" if text else ""), ("\n".join(notes) + "\n" if notes else ""), 0
+      parts.append(body)
+  if stderr.strip() and stderr.strip() not in parts:
+    parts.append(stderr.strip())
+  return "\n".join(parts)
+
+
+def translate_output(stdout, stderr, code, event):
+  """Return (stdout_text, stderr_text, exit_code, queued_message) for Kiro.
+
+  Kiro passes hook output to the model in two cases only: stdout of a
+  SessionStart hook that exits 0, and stderr of a PreToolUse hook that exits 2
+  (which also blocks the tool). It drops the output of PostToolUse hooks and
+  the stdout of a PreToolUse hook that exits 0. What Claude Code would have
+  shown the model in those cases is returned as queued_message, for the Stop
+  hook (`--flush`) to deliver at the end of the turn.
+  """
+  if event in ("Stop", "SubagentStop", "PreCompact"):
+    return "", "", 0, ""
+  if event == "PreToolUse":
+    if code == 2:
+      msg = stderr.strip() or stdout.strip()
+      return "", msg + ("\n" if msg else ""), 2, ""
+    return "", "", 0, hook_message(stdout, stderr)
+  if event == "PostToolUse":
+    return "", "", 0, hook_message(stdout, stderr)
+  # SessionStart and anything else: stdout as text, as Kiro expects.
+  if code != 0:
+    msg = stderr.strip() or stdout.strip()
+    return "", msg + ("\n" if msg else ""), code, ""
+  text = hook_message(stdout, "")
+  return (text + "\n" if text else ""), (stderr.strip() + "\n" if stderr.strip() else ""), 0, ""
+
+
+# ----------------------------------------------------------------- queue
+
+QUEUE_REL = Path("production") / "session-logs" / "kiro-hook-queue.jsonl"
+FLUSH_LIMIT = 6000
+
+
+def queue_path(root):
+  return Path(root) / QUEUE_REL
+
+
+def enqueue(root, script, claude, message):
+  try:
+    q = queue_path(root)
+    q.parent.mkdir(parents=True, exist_ok=True)
+    ti = claude.get("tool_input") or {}
+    entry = {"hook": Path(script).stem, "event": claude.get("hook_event_name"),
+             "tool": claude.get("tool_name"), "path": ti.get("file_path") or "", "message": message}
+    with open(q, "a") as f:
+      f.write(json.dumps(entry) + "\n")
+  except Exception:
+    pass
+
+
+def flush(root):
+  """For the Stop / SubagentStop hook: deliver and clear the queued messages.
+  Exit 1 with them on stderr keeps the agent working one more turn."""
+  q = queue_path(root)
+  if not q.is_file():
+    return 0
+  taken = q.with_name(q.name + f".{os.getpid()}")
+  try:
+    os.replace(q, taken)
+  except OSError:
+    return 0
+  try:
+    lines = taken.read_text(errors="replace").splitlines()
+  finally:
+    try:
+      taken.unlink()
+    except OSError:
+      pass
+  seen, items = set(), []
+  for line in lines:
+    try:
+      e = json.loads(line)
+    except ValueError:
+      continue
+    key = (e.get("hook"), e.get("message"))
+    if not e.get("message") or key in seen:
+      continue
+    seen.add(key)
+    where = f" after {e.get('tool')} on {e['path']}" if e.get("path") else ""
+    items.append(f"[{e.get('hook')}{where}]\n{e['message'].strip()}")
+  if not items:
+    return 0
+  head = ("Project hooks reported the following during this turn. Kiro could not show them when they "
+          "ran, so they arrive now. Act on each one (fix what they say is broken), then finish your answer.\n\n")
+  text = head + "\n\n".join(items)
+  if len(text) > FLUSH_LIMIT:
+    text = text[:FLUSH_LIMIT] + "\n... (cut; run the hook's own check command for the rest)"
+  sys.stderr.write(text + "\n")
+  return 1
 
 
 def main(argv):
   if len(argv) != 2:
-    print("usage: kiro-adapter.py <claude-hook-script>", file=sys.stderr)
+    print("usage: kiro-adapter.py <claude-hook-script> | --flush", file=sys.stderr)
     return 0
   script = argv[1]
   raw = sys.stdin.read()
@@ -217,8 +305,10 @@ def main(argv):
     print("kiro-adapter: the hook payload was not JSON; hook skipped", file=sys.stderr)
     return 0
   event = payload.get("hook_event_name") or ""
-  claude = translate(payload)
   root = project_root(payload)
+  if script == "--flush":
+    return flush(root)
+  claude = translate(payload)
   if claude is None:
     if event in ("PreToolUse", "PostToolUse"):
       note_skipped(root, payload, script)
@@ -230,7 +320,9 @@ def main(argv):
   proc = subprocess.run(
     ["bash", script], input=json.dumps(claude), capture_output=True, text=True, cwd=root, env=env
   )
-  out, err, code = translate_output(proc.stdout, proc.stderr, proc.returncode, event)
+  out, err, code, queued = translate_output(proc.stdout, proc.stderr, proc.returncode, event)
+  if queued:
+    enqueue(root, script, claude, queued)
   sys.stdout.write(out)
   sys.stderr.write(err)
   return code

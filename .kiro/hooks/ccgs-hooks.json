@@ -117,6 +117,26 @@
         "command": "bash .kiro/hooks/kiro-adapter.sh .claude/hooks/session-stop.sh"
       },
       "timeout": 10
+    },
+    {
+      "name": "deliver-hook-messages-stop",
+      "description": "Deliver the hook messages Kiro could not show when they ran (queued by the adapter)",
+      "trigger": "Stop",
+      "action": {
+        "type": "command",
+        "command": "bash .kiro/hooks/kiro-adapter.sh --flush"
+      },
+      "timeout": 10
+    },
+    {
+      "name": "deliver-hook-messages-subagentstop",
+      "description": "Deliver the hook messages Kiro could not show when they ran (queued by the adapter)",
+      "trigger": "SubagentStop",
+      "action": {
+        "type": "command",
+        "command": "bash .kiro/hooks/kiro-adapter.sh --flush"
+      },
+      "timeout": 10
     }
   ]
 }

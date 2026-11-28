@@ -377,8 +377,12 @@ class RealHooks(unittest.TestCase):
     cls.cfg = json.loads(cls.out[".kiro/hooks/ccgs-hooks.json"])
 
   def test_expected_hooks(self):
-    names = [h["name"] for h in self.cfg["hooks"]]
+    names = [h["name"] for h in self.cfg["hooks"] if not h["name"].startswith("deliver-hook-messages")]
     self.assertEqual(len(names), 11)
+    flush = [h for h in self.cfg["hooks"] if h["name"].startswith("deliver-hook-messages")]
+    self.assertEqual(sorted(h["trigger"] for h in flush), ["Stop", "SubagentStop"])
+    for h in flush:
+      self.assertEqual(h["action"]["command"], "bash .kiro/hooks/kiro-adapter.sh --flush")
     for skipped in convert.SKIPPED_HOOKS:
       self.assertNotIn(skipped, names)
     self.assertEqual(self.cfg["version"], "v1")
@@ -387,6 +391,8 @@ class RealHooks(unittest.TestCase):
     names = [h["name"] for h in self.cfg["hooks"]]
     self.assertEqual(len(names), len(set(names)))
     for h in self.cfg["hooks"]:
+      if h["name"].startswith("deliver-hook-messages"):
+        continue
       self.assertTrue((REAL_ROOT / ".claude/hooks" / (h["name"] + ".sh")).is_file(), h["name"])
       self.assertEqual(h["action"]["command"], f"bash .kiro/hooks/kiro-adapter.sh .claude/hooks/{h['name']}.sh")
       self.assertIn(h["trigger"], {"SessionStart", "PreToolUse", "PostToolUse", "PreCompact", "Stop"})

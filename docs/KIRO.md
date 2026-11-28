@@ -68,7 +68,7 @@ running anything.
 | Skill `allowed-tools` | Not enforced per skill. The same script allowances are in the installed permission rules. `godot *` and `timeout N godot --headless *` are left out on purpose, so Kiro asks before running them |
 | Sub-agent permissions | A sub-agent also obeys the parent session's policy, so you may be asked for approval more often |
 | Hooks not ported | `notify`, `log-agent`, `log-agent-stop` (Kiro has no Notification or SubagentStart event), and `validate-agent-artifact` (it needs the sub-agent's transcript path, which Kiro's SubagentStop does not send). Also no status line |
-| Hook output | Claude's `additionalContext` is printed as plain text, which Kiro adds to the agent's context. A hook that exits 2 blocks the tool, as before |
+| Hook output | Kiro passes hook output to the model in two cases only: stdout of a `SessionStart` hook that exits 0, and stderr of a `PreToolUse` hook that exits 2 (which blocks the tool). It drops `PostToolUse` output and the warnings a `PreToolUse` hook prints when it lets the call through. The adapter queues those messages in `production/session-logs/kiro-hook-queue.jsonl`, and the `deliver-hook-messages` hooks (`Stop`, `SubagentStop`) hand them to the agent when it tries to end its turn: Kiro then runs one more turn. So `validate-assets`, `validate-write`, `validate-registry`, `validate-skill-change` and the warnings of `validate-commit` and `validate-push` reach the model at the end of the turn instead of right after the tool call. Kiro allows this once per turn |
 | `--agent <name>` on `kiro-cli chat --no-interactive` | Failed to find the converted agents in testing (Kiro 3.7.0). Sub-agent use by name works. Pick an agent in the IDE or CLI agent picker |
 
 ## Acceptance results
@@ -98,6 +98,7 @@ Claude Code behaves the same (checked with the same command). A git
 | Agents in Kiro | `game-designer` started as a sub-agent by name, with no shell tool, as its source file says |
 | Steering in Kiro | The model saw the session-start block, the skill list and the tool-mapping steering |
 | Permissions | Kiro IDE (log `acp.policy-eval.complete`, Supervised mode): `deny` for `git push --force`, `git push -f`, `git push <remote> +HEAD`, `git reset --hard`, `git clean -n -f`, `git clean -n -fdx`, `rm -rf`, a force push after `&&`, reading `.env.ccgs-test` and writing it; `allow` for `git status --short`. The IDE logs the shell tool as `run_command` with capability `shell` at the policy layer (hooks see `execute_bash`), so the shell rules cover that name. Kiro CLI gave the same results. Seven refusals in a row trip Kiro's loop guard ("failed 7 consecutive times"), which asks whether to continue; that is expected |
+| Hook messages | Kiro IDE: `validate-read` refused a 126 KB design doc read whole and allowed a bounded read; the session-start block was in context; `game-designer` ran as a sub-agent without shell. A broken JSON write gave the agent no message (the IDE drops PostToolUse output); with the queue and the Stop hook, Kiro CLI delivered the `validate-assets` message after the turn and the agent fixed the file |
 | Not checked | `/setup-engine` through to a built game, the other 72 skills' specs, and a permission prompt count compared with Claude Code |
 
 An overall percentage cannot be measured from these checks. They show that the
