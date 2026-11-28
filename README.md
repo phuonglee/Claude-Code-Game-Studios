@@ -170,6 +170,8 @@ clutter, not evidence.
 
 ## Getting Started
 
+> Using Kiro instead of Claude Code? A generated `.kiro/` folder ships with the repo; see [docs/KIRO.md](docs/KIRO.md).
+
 ### Prerequisites
 
 - [Git](https://git-scm.com/)
