@@ -117,5 +117,109 @@ class Steering(unittest.TestCase):
     self.assertEqual(before, after)
 
 
+SKILL_SRC = (
+  '---\nname: demo\ndescription: "Does a thing. Use when asked."\nargument-hint: "[x]"\n'
+  'user-invocable: true\nallowed-tools: Read, Bash(bash .claude/scripts/a.sh *)\nmodel: sonnet\n---\n\n'
+  '!`bash "${CLAUDE_SKILL_DIR}/../../hooks/yaml-helper.sh" resolve_config --keys automation`\n\n'
+  'Resolved above.\nArg: `$ARGUMENTS` here.\nRead `references/a.md`. Dir ${CLAUDE_SKILL_DIR}/x.\n'
+)
+
+
+class Skills(unittest.TestCase):
+  def setUp(self):
+    self.tmp = tempfile.TemporaryDirectory()
+    self.root = Path(self.tmp.name)
+    make_project(self.root)
+    d = self.root / ".claude/skills/demo"
+    (d / "references").mkdir(parents=True)
+    (d / "SKILL.md").write_text(SKILL_SRC)
+    (d / "references/a.md").write_text("see ${CLAUDE_SKILL_DIR}/b\n")
+    (d / "CONTRACT.md").write_text("contract\n")
+    m = self.root / ".claude/skills/hot"
+    (m / "references").mkdir(parents=True)
+    (m / "SKILL.md").write_text(
+      '---\nname: hot\ndescription: "Risky."\ndisable-model-invocation: true\n---\nRead `references/r.md` and CONTRACT.md.\n'
+    )
+    (m / "references/r.md").write_text("r\n")
+
+  def tearDown(self):
+    self.tmp.cleanup()
+
+  def test_skill_frontmatter_and_body(self):
+    out = convert.generate(self.root)
+    text = out[".kiro/skills/demo/SKILL.md"]
+    fm, body = convert.split_frontmatter(text)
+    data, _ = convert.parse_frontmatter(fm)
+    self.assertEqual(data["name"], "demo")
+    self.assertNotIn("allowed-tools", fm)
+    self.assertNotIn("user-invocable", fm)
+    self.assertIn("argument-hint", fm)
+    self.assertIn("```bash\nbash \".claude/hooks/yaml-helper.sh\" resolve_config --keys automation\n```", body)
+    self.assertNotIn("${CLAUDE_SKILL_DIR}", text)
+    self.assertNotIn("$ARGUMENTS", text)
+    self.assertNotIn("\n!`", text)
+    self.assertIn(".claude/skills/demo/x", body)
+
+  def test_skill_support_files_copied(self):
+    out = convert.generate(self.root)
+    self.assertEqual(out[".kiro/skills/demo/references/a.md"], "see .claude/skills/demo/b\n")
+    self.assertEqual(out[".kiro/skills/demo/CONTRACT.md"], "contract\n")
+
+  def test_manual_skill_becomes_manual_steering(self):
+    out = convert.generate(self.root)
+    self.assertNotIn(".kiro/skills/hot/SKILL.md", out)
+    text = out[".kiro/steering/hot.md"]
+    self.assertIn("inclusion: manual", text)
+    self.assertIn(".claude/skills/hot/references/r.md", text)
+    self.assertIn(".claude/skills/hot/CONTRACT.md", text)
+
+  def test_each_skill_in_exactly_one_place(self):
+    out = convert.generate(self.root)
+    for name in ("demo", "hot"):
+      places = [k for k in out if k in (f".kiro/skills/{name}/SKILL.md", f".kiro/steering/{name}.md")]
+      self.assertEqual(len(places), 1, name)
+
+
+REAL_ROOT = Path(__file__).resolve().parents[2]
+
+
+@unittest.skipUnless((REAL_ROOT / ".claude/skills").is_dir(), "no real project")
+class RealSkills(unittest.TestCase):
+  @classmethod
+  def setUpClass(cls):
+    cls.out = convert.generate(REAL_ROOT)
+    cls.sources = sorted(p.parent.name for p in (REAL_ROOT / ".claude/skills").glob("*/SKILL.md"))
+
+  def test_every_skill_present_once(self):
+    self.assertEqual(len(self.sources), 74)
+    for name in self.sources:
+      places = [k for k in self.out if k in (f".kiro/skills/{name}/SKILL.md", f".kiro/steering/{name}.md")]
+      self.assertEqual(len(places), 1, name)
+
+  def test_skill_files_valid(self):
+    allowed = {"name", "description", "license", "compatibility", "metadata"}
+    for name in self.sources:
+      key = f".kiro/skills/{name}/SKILL.md"
+      if key not in self.out:
+        continue
+      fm, body = convert.split_frontmatter(self.out[key])
+      data, _ = convert.parse_frontmatter(fm)
+      self.assertEqual(data["name"], name)
+      self.assertRegex(name, r"^[a-z0-9-]{1,64}$")
+      self.assertLessEqual(len(data["description"]), 1024, name)
+      self.assertGreater(len(data["description"]), 0, name)
+      self.assertEqual(set(data) - allowed, set(), name)
+      self.assertLess(len(self.out[key]), 30000, name)
+
+  def test_no_claude_only_syntax_left(self):
+    for key, text in self.out.items():
+      if key.endswith("kiro-tool-mapping.md"):
+        continue  # explains the old names on purpose
+      if key.startswith(".kiro/skills/") or key.startswith(".kiro/steering/"):
+        self.assertNotIn("${CLAUDE_SKILL_DIR}", text, key)
+        self.assertNotIn("$ARGUMENTS", text, key)
+        self.assertNotRegex(text, r"(?m)^!`", key)
+
+
 if __name__ == "__main__":
   unittest.main()
